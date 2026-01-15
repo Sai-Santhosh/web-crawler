@@ -490,7 +490,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 **Sai Santhosh V C**
 
-- GitHub: [@saisanthosh](https://github.com/saisanthosh)
+- GitHub: [@saisanthosh](https://github.com/sai-santhosh)
 
 ---
 
