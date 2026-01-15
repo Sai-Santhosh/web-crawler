@@ -1,0 +1,21 @@
+# =============================================================================
+# Web Crawler Runner - Production Dependencies
+# Author: Sai Santhosh V C
+# License: MIT
+# =============================================================================
+
+# Core dependencies
+pika>=1.3.2
+docker>=7.0.0
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+
+# Logging
+structlog>=24.1.0
+
+# CLI
+typer>=0.9.0
+rich>=13.7.0
+
+# Utilities
+tenacity>=8.2.3

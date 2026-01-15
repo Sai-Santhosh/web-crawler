@@ -1,0 +1,54 @@
+# =============================================================================
+# Web Crawler - Docker Ignore
+# Author: Sai Santhosh V C
+# License: MIT
+# =============================================================================
+
+# Git
+.git
+.gitignore
+
+# Documentation
+README.md
+LICENSE
+docs/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Node.js
+**/node_modules
+**/npm-debug.log
+**/coverage
+
+# Python
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.mypy_cache
+**/venv
+**/.venv
+
+# Scala
+**/target
+**/.bsp
+**/.metals
+
+# Logs
+**/logs
+**/*.log
+
+# Tests (keep in repo, but not in Docker image)
+**/tests
+**/test
+
+# Environment files
+**/.env
+**/.env.local

@@ -1,0 +1,362 @@
+# =============================================================================
+# Web Crawler - Docker Compose Production Configuration
+#
+# Orchestrates all services for the distributed web crawler:
+# - Fetcher: Playwright-based page fetching (Node.js/TypeScript)
+# - Extractor: Link extraction with Flink (Scala)
+# - Runner: Orchestration service (Python)
+# - Infrastructure: Kafka, RabbitMQ, MinIO, Flink
+#
+# Author: Sai Santhosh V C
+# License: MIT
+# =============================================================================
+
+version: '3.8'
+
+# =============================================================================
+# Services
+# =============================================================================
+services:
+
+  # ---------------------------------------------------------------------------
+  # Fetcher Service - Page Fetching with Playwright
+  # ---------------------------------------------------------------------------
+  fetcher:
+    build:
+      context: ./fetcher
+      dockerfile: Dockerfile
+    container_name: webcrawler-fetcher
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+      - RABBITMQ_HOST=rmq
+      - RABBITMQ_PORT=5672
+      - RABBITMQ_USER=rmq
+      - RABBITMQ_PASSWORD=rmq123
+      - RABBITMQ_VHOST=/
+      - RABBITMQ_QUEUE_NAME=frontier
+      - KAFKA_BROKER_01=kafka:29092
+      - KAFKA_TOPIC=htmls
+      - MINIO_HOST=minio
+      - MINIO_PORT=9000
+      - MINIO_ACCESS_KEY=minio
+      - MINIO_SECRET_KEY=minio123
+      - PLAYWRIGHT_BROWSER=chromium
+      - PLAYWRIGHT_HEADLESS=true
+      - PLAYWRIGHT_TAB_LIMIT=10
+    volumes:
+      - fetcher_logs:/app/logs
+    networks:
+      - crawler_network
+    depends_on:
+      rmq:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+        reservations:
+          memory: 512M
+
+  # ---------------------------------------------------------------------------
+  # Runner Service - Crawl Orchestration
+  # ---------------------------------------------------------------------------
+  runner:
+    build:
+      context: ./runner
+      dockerfile: Dockerfile
+    container_name: webcrawler-runner
+    environment:
+      - APP_ENV=production
+      - LOG_LEVEL=INFO
+      - RABBITMQ_HOST=rmq
+      - RABBITMQ_PORT=5672
+      - RABBITMQ_USER=rmq
+      - RABBITMQ_PASSWORD=rmq123
+      - RABBITMQ_VHOST=/
+      - RABBITMQ_QUEUE_NAME=frontier
+      - KAFKA_TOPIC_NAME=htmls
+      - FLINK_JOB_CLASS_NAME=com.webcrawler.extractor.Extractor
+      - FLINK_JAR_PATH=jars/extractor-assembly-1.0.0.jar
+      - FLINK_CONTAINER_NAME=jobmanager
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - crawler_network
+    depends_on:
+      - fetcher
+      - jobmanager
+      - taskmanager
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Zookeeper - Kafka Coordination
+  # ---------------------------------------------------------------------------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.3
+    container_name: webcrawler-zookeeper
+    hostname: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_SYNC_LIMIT: 2
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_log:/var/lib/zookeeper/log
+    networks:
+      - crawler_network
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Kafka - Message Streaming
+  # ---------------------------------------------------------------------------
+  kafka:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: webcrawler-kafka
+    hostname: kafka
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_RETENTION_BYTES: 1073741824
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    networks:
+      - crawler_network
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Kafka Setup - Topic Creation
+  # ---------------------------------------------------------------------------
+  kafka-setup:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: webcrawler-kafka-setup
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: ignored
+      KAFKA_ZOOKEEPER_CONNECT: ignored
+    command: >
+      bash -c "
+        echo 'Waiting for Kafka to be ready...' &&
+        cub kafka-ready -b kafka:29092 1 30 &&
+        kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --partitions 3 --replication-factor 1 --topic htmls &&
+        echo 'Topics created successfully'
+      "
+    networks:
+      - crawler_network
+
+  # ---------------------------------------------------------------------------
+  # RabbitMQ - Message Queue
+  # ---------------------------------------------------------------------------
+  rmq:
+    image: rabbitmq:3.12-management-alpine
+    container_name: webcrawler-rmq
+    hostname: rmq
+    environment:
+      RABBITMQ_DEFAULT_USER: rmq
+      RABBITMQ_DEFAULT_PASS: rmq123
+      RABBITMQ_DEFAULT_VHOST: /
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    networks:
+      - crawler_network
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # MinIO - Object Storage
+  # ---------------------------------------------------------------------------
+  minio:
+    image: minio/minio:RELEASE.2024-01-05T22-17-24Z
+    container_name: webcrawler-minio
+    hostname: minio
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio123
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    networks:
+      - crawler_network
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # MinIO Setup - Bucket Creation
+  # ---------------------------------------------------------------------------
+  minio-setup:
+    image: minio/mc:RELEASE.2024-01-05T05-04-18Z
+    container_name: webcrawler-minio-setup
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+        sleep 5 &&
+        mc alias set myminio http://minio:9000 minio minio123 &&
+        mc mb --ignore-existing myminio/screenshots &&
+        mc mb --ignore-existing myminio/htmls &&
+        echo 'MinIO buckets created successfully'
+      "
+    networks:
+      - crawler_network
+
+  # ---------------------------------------------------------------------------
+  # Extractor Build - JAR Assembly
+  # ---------------------------------------------------------------------------
+  extractor-build:
+    build:
+      context: ./extractor
+      dockerfile: Dockerfile
+    container_name: webcrawler-extractor-build
+    volumes:
+      - extractor_jar:/extractor/target/scala-2.12
+    command: >
+      cp -v extractor-assembly-1.0.0.jar target/scala-2.12/
+    networks:
+      - crawler_network
+
+  # ---------------------------------------------------------------------------
+  # Flink JobManager
+  # ---------------------------------------------------------------------------
+  jobmanager:
+    image: apache/flink:1.17.1-scala_2.12
+    container_name: webcrawler-jobmanager
+    hostname: jobmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        jobmanager.memory.process.size: 1600m
+        taskmanager.numberOfTaskSlots: 2
+        parallelism.default: 1
+      - RABBITMQ_HOST=rmq
+      - RABBITMQ_PORT=5672
+      - RABBITMQ_USER=rmq
+      - RABBITMQ_PASSWORD=rmq123
+      - RABBITMQ_VHOST=/
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+    volumes:
+      - extractor_jar:/opt/flink/jars:ro
+      - flink_checkpoints:/opt/flink/checkpoints
+    ports:
+      - "8081:8081"
+    networks:
+      - crawler_network
+    depends_on:
+      - extractor-build
+      - rmq
+      - kafka
+    command: jobmanager
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/config"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Flink TaskManager
+  # ---------------------------------------------------------------------------
+  taskmanager:
+    image: apache/flink:1.17.1-scala_2.12
+    container_name: webcrawler-taskmanager
+    hostname: taskmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        taskmanager.memory.process.size: 1728m
+        taskmanager.numberOfTaskSlots: 2
+      - RABBITMQ_HOST=rmq
+      - RABBITMQ_PORT=5672
+      - RABBITMQ_USER=rmq
+      - RABBITMQ_PASSWORD=rmq123
+      - RABBITMQ_VHOST=/
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
+    networks:
+      - crawler_network
+    depends_on:
+      - jobmanager
+    command: taskmanager
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          memory: 2G
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  crawler_network:
+    driver: bridge
+    name: webcrawler-network
+
+# =============================================================================
+# Volumes
+# =============================================================================
+volumes:
+  zookeeper_data:
+    name: webcrawler-zookeeper-data
+  zookeeper_log:
+    name: webcrawler-zookeeper-log
+  kafka_data:
+    name: webcrawler-kafka-data
+  rabbitmq_data:
+    name: webcrawler-rabbitmq-data
+  minio_data:
+    name: webcrawler-minio-data
+  extractor_jar:
+    name: webcrawler-extractor-jar
+  flink_checkpoints:
+    name: webcrawler-flink-checkpoints
+  fetcher_logs:
+    name: webcrawler-fetcher-logs
